@@ -426,18 +426,37 @@ describe('a bucket as the target', () => {
       meanwhile: (mine: Record<string, unknown>) => Promise<void>,
       inputs: Record<string, string> = {},
     ) => {
-      await lostOnce((url, method) => method === 'PUT' && url.includes('/runs/'));
-      const uploading = uploadText('mine', inputs);
-      const mine = await vi.waitFor(
-        async () => {
-          const response = await target.raw.send('GET', nameKeyOf('app.bin'));
-          expect(response.status).toBe(200);
-          return (await response.json()) as Record<string, unknown>;
-        },
-        { interval: 10, timeout: 900 },
-      );
-      await meanwhile(mine);
-      return { mine, result: await uploading };
+      let hasLostCommit = false;
+      let hasRunMeanwhile = false;
+      let mine: Record<string, unknown> | undefined;
+      let meanwhileError: unknown;
+      await target.interpose(({ method, url = '' }) => {
+        if (!url.includes('/runs/')) return undefined;
+        if (method === 'PUT' && !hasLostCommit) {
+          hasLostCommit = true;
+          return 'lose-answer';
+        }
+        if (method === 'GET' && hasLostCommit && !hasRunMeanwhile) {
+          hasRunMeanwhile = true;
+          return (async () => {
+            try {
+              const response = await target.raw.send('GET', nameKeyOf('app.bin'));
+              expect(response.status).toBe(200);
+              mine = (await response.json()) as Record<string, unknown>;
+              await meanwhile(mine);
+            } catch (error) {
+              meanwhileError = error;
+              throw error;
+            }
+            return undefined;
+          })();
+        }
+        return undefined;
+      });
+      const result = await uploadText('mine', inputs);
+      if (meanwhileError !== undefined) throw meanwhileError;
+      if (mine === undefined) throw new Error('The retry never ran after the lost commit answer');
+      return { mine, result };
     };
 
     it("doesn't point a name at data another job deleted by replacing it", async () => {
@@ -922,48 +941,51 @@ describe('a bucket as the target', () => {
       timeout: 180_000,
     }, async () => {
       const bundle = await buildBundle(UPLOAD_ACTION);
-      const seen: string[] = [];
-      await target.interpose(({ method, url = '' }) => {
-        const { searchParams } = new URL(url, 'http://localhost');
-        if (method === 'POST' && searchParams.has('uploads')) seen.push('start');
-        if (method === 'PUT' && searchParams.has('partNumber')) seen.push('part');
-        if (method === 'PUT' && url.includes('/artifacts/') && !searchParams.has('partNumber')) {
-          seen.push('whole');
-        }
-        return undefined;
-      });
-      const reporter = join(runner.rootDir, 'report-peak-memory.mjs');
-      await writeFile(reporter, PEAK_REPORTER);
-      const upload = async (size: number) => {
-        seen.length = 0;
-        const { exitCode, stdout, stderr } = await runner.runNode(ACTION_NODE, [bundle], {
-          ...target.inputs(),
-          ...target.env(),
-          INPUT_PATH: await pathOfSize(size),
-          INPUT_ARCHIVE: 'false',
-          INPUT_OVERWRITE: 'true',
-          NODE_OPTIONS: `--import=${reporter}`,
+      try {
+        const seen: string[] = [];
+        await target.interpose(({ method, url = '' }) => {
+          const { searchParams } = new URL(url, 'http://localhost');
+          if (method === 'POST' && searchParams.has('uploads')) seen.push('start');
+          if (method === 'PUT' && searchParams.has('partNumber')) seen.push('part');
+          if (method === 'PUT' && url.includes('/artifacts/') && !searchParams.has('partNumber')) {
+            seen.push('whole');
+          }
+          return undefined;
         });
-        expect(stdout).not.toContain('::error::');
-        expect(exitCode).toBe(0);
-        return {
-          requests: Object.groupBy(seen, kind => kind),
-          peakBytes: Number(/peak-kib=(\d+)/.exec(stderr)?.[1]) * 1024,
+        const reporter = join(runner.rootDir, 'report-peak-memory.mjs');
+        await writeFile(reporter, PEAK_REPORTER);
+        const upload = async (size: number) => {
+          seen.length = 0;
+          const { exitCode, stdout, stderr } = await runner.runNode(ACTION_NODE, [bundle], {
+            ...target.inputs(),
+            ...target.env(),
+            INPUT_PATH: await pathOfSize(size),
+            INPUT_ARCHIVE: 'false',
+            INPUT_OVERWRITE: 'true',
+            NODE_OPTIONS: `--import=${reporter}`,
+          });
+          expect(stdout).not.toContain('::error::');
+          expect(exitCode).toBe(0);
+          return {
+            requests: Object.groupBy(seen, kind => kind),
+            peakBytes: Number(/peak-kib=(\d+)/.exec(stderr)?.[1]) * 1024,
+          };
         };
-      };
 
-      const below = await upload(1024 ** 3 - 1);
-      expect(below.requests.whole).toHaveLength(1);
-      expect(below.requests.part).toBeUndefined();
-      // Every other memory test here is in parts, by the threshold they build with.
-      expect(below.peakBytes).toBeGreaterThan(0);
-      expect(below.peakBytes).toBeLessThan(512 * 1024 ** 2);
+        const below = await upload(1024 ** 3 - 1);
+        expect(below.requests.whole).toHaveLength(1);
+        expect(below.requests.part).toBeUndefined();
+        // Every other memory test here is in parts, by the threshold they build with.
+        expect(below.peakBytes).toBeGreaterThan(0);
+        expect(below.peakBytes).toBeLessThan(512 * 1024 ** 2);
 
-      const at = await upload(1024 ** 3);
-      expect(at.requests.whole).toBeUndefined();
-      expect(at.requests.start).toHaveLength(1);
-      expect(at.requests.part).toHaveLength(64);
-      await removeBundle(bundle);
+        const at = await upload(1024 ** 3);
+        expect(at.requests.whole).toBeUndefined();
+        expect(at.requests.start).toHaveLength(1);
+        expect(at.requests.part).toHaveLength(64);
+      } finally {
+        await removeBundle(bundle);
+      }
     });
   });
 
@@ -1012,8 +1034,13 @@ describe('a bucket as the target', () => {
       expect(head.headers.get('content-length')).toBe(String(6 * MIB));
 
       const again = await finish(uploadId, etags);
-      // AWS may repeat its answer for a while, and neither is an error to the client.
-      expect(again.text.includes('<Error>') ? again.status : 404).toBe(404);
+      // AWS may repeat its 200 answer for a while; other stores report 404 NoSuchUpload.
+      if (again.text.includes('<Error>')) {
+        expect(again.status).toBe(404);
+        expect(again.text).toContain('NoSuchUpload');
+      } else {
+        expect(again.status).toBe(200);
+      }
     });
 
     it('refuses a part under 5 MiB other than the last', async () => {
@@ -1076,14 +1103,14 @@ describe('a bucket as the target', () => {
 
     const uploaded = await runUpload({ INPUT_PATH: path, INPUT_ARCHIVE: 'false' }, options);
     expect(uploaded.exitCode).toBe(0);
-    expect(Number(/peak-kib=(\d+)/.exec(uploaded.stderr)?.[1]) * 1024).toBeLessThan(
-      PEAK_IN_PARTS_BYTES,
-    );
+    const uploadPeakBytes = Number(/peak-kib=(\d+)/.exec(uploaded.stderr)?.[1]) * 1024;
+    expect(uploadPeakBytes).toBeGreaterThan(0);
+    expect(uploadPeakBytes).toBeLessThan(PEAK_IN_PARTS_BYTES);
 
     const downloaded = await runDownload({ INPUT_NAME: 'big.bin', INPUT_PATH: 'out' }, options);
     expect(downloaded.exitCode).toBe(0);
-    expect(Number(/peak-kib=(\d+)/.exec(downloaded.stderr)?.[1]) * 1024).toBeLessThan(
-      fileBytes / 2,
-    );
+    const downloadPeakBytes = Number(/peak-kib=(\d+)/.exec(downloaded.stderr)?.[1]) * 1024;
+    expect(downloadPeakBytes).toBeGreaterThan(0);
+    expect(downloadPeakBytes).toBeLessThan(fileBytes / 2);
   });
 });

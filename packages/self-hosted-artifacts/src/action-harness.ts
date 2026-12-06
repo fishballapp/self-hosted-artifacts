@@ -156,6 +156,7 @@ export type Stored = {
 
 /** What a proxy in front of a target does with a request: answer it, pass it on and lose the answer, or never answer. */
 export type Interception = { status: number; message: string } | 'lose-answer' | 'hang' | undefined;
+export type Interceptor = (request: IncomingMessage) => Interception | Promise<Interception>;
 
 /**
  * Set these to run the suites against a real store, such as a throwaway MinIO: each test gets a new
@@ -194,15 +195,18 @@ export const startRunner = async ({ keys }: { keys: CryptoKeyPair }) => {
   await Promise.all([workDir, runnerTemp, storeDir].map(directory => mkdir(directory)));
 
   let claims = CURRENT_RUN;
+  let tokensSigned = 0;
   let stopArtifactServer: () => Promise<void> = async () => undefined;
   const tokenRequests: { url: URL; authorization: string | undefined }[] = [];
   const stops: (() => Promise<void>)[] = [];
 
   const signToken = async () => {
+    tokensSigned += 1;
     const nowSeconds = Temporal.Now.instant().epochMilliseconds / 1000;
     const signed = `${encodeJson({ alg: 'RS256', kid: 'key-1' })}.${encodeJson({
       iss: 'https://token.actions.githubusercontent.com',
       aud: AUDIENCE,
+      jti: String(tokensSigned),
       nbf: nowSeconds,
       exp: nowSeconds + 300,
       repository_owner_id: '42',
@@ -324,14 +328,15 @@ export const startRunner = async ({ keys }: { keys: CryptoKeyPair }) => {
     answerBody,
   }: {
     origin: string;
-    intercept: (request: IncomingMessage) => Interception;
+    intercept: Interceptor;
     answerBody: (message: string) => string;
   }) => {
     const backend = new URL(origin);
-    const proxy = createServer((req, res) => {
-      // As on a fake server: a probe of a loopback port asks for `/`, and no client does.
-      if (req.url === '/') return void res.writeHead(404).end();
-      const interception = intercept(req);
+    const applyInterception = (
+      req: IncomingMessage,
+      res: ServerResponse,
+      interception: Interception,
+    ) => {
       if (interception === 'hang') return void req.resume();
       if (interception !== undefined && interception !== 'lose-answer') {
         req.resume();
@@ -368,16 +373,30 @@ export const startRunner = async ({ keys }: { keys: CryptoKeyPair }) => {
       });
       req.pipe(forward);
       return undefined;
+    };
+    const proxy = createServer((req, res) => {
+      // As on a fake server: a probe of a loopback port asks for `/`, and no client does.
+      if (req.url === '/') return void res.writeHead(404).end();
+      const decision = intercept(req);
+      if (decision instanceof Promise) {
+        req.pause();
+        void (async () => {
+          try {
+            applyInterception(req, res, await decision);
+          } catch {
+            res.destroy();
+          }
+        })();
+        return undefined;
+      }
+      return applyInterception(req, res, decision);
     });
     stops.push(() => closeServer(proxy));
     return listenOnLoopback(proxy);
   };
 
   /** What's the same of a server whichever store it has: the routes, as a job and a person use them. */
-  const serverRoutes = (
-    realUrl: string,
-    onInterpose: (intercept: (request: IncomingMessage) => Interception) => void,
-  ) => {
+  const serverRoutes = (realUrl: string, onInterpose: (intercept: Interceptor) => void) => {
     let url = realUrl;
     const authorized = async () => ({ Authorization: `Bearer ${await signToken()}` });
     /** The three steps a job takes, each token minted as it would be. */
@@ -448,7 +467,7 @@ export const startRunner = async ({ keys }: { keys: CryptoKeyPair }) => {
       reachable: (link: string) => `${realUrl}${new URL(link).pathname}`,
       goneLinkStatuses: [404],
       /** From here on, a step goes through a proxy. */
-      interpose: async (intercept: (request: IncomingMessage) => Interception) => {
+      interpose: async (intercept: Interceptor) => {
         onInterpose(intercept);
         url = await startProxy({
           origin: realUrl,
@@ -668,7 +687,7 @@ export const startRunner = async ({ keys }: { keys: CryptoKeyPair }) => {
       },
       readBytes: async (artifact: Stored) =>
         Buffer.from(await (await raw.send('GET', dataKeyOf(artifact))).arrayBuffer()),
-      interpose: async (intercept: (request: IncomingMessage) => Interception) => {
+      interpose: async (intercept: Interceptor) => {
         endpoint = await startProxy({
           origin: realEndpoint,
           intercept,
@@ -696,7 +715,7 @@ export const startRunner = async ({ keys }: { keys: CryptoKeyPair }) => {
    */
   const startServerS3Target = async ({ sessionToken }: { sessionToken?: string } = {}) => {
     const { fake, realEndpoint, bucket, raw, env } = await startBucket({ isPublic: false });
-    let interceptBucket: (request: IncomingMessage) => Interception = () => undefined;
+    let interceptBucket: Interceptor = () => undefined;
     const endpoint =
       REAL_S3?.hasBucketPolicies === false
         ? realEndpoint

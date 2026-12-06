@@ -9,6 +9,7 @@ import * as NodeServices from '@effect/platform-node/NodeServices';
 import * as Effect from 'effect/Effect';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fromBufferPromise } from 'yauzl';
 import { MERGE_ACTION } from '../tsdown.config.ts';
 import {
   AUDIENCE,
@@ -590,7 +591,8 @@ describe.each(TARGET_KINDS)('merging, against %s', kind => {
         /^::error::Merged into merged-artifacts\.zip, but couldn't delete: build-b\.zip \(.*not yours/m,
       );
       expect(await merged()).toEqual({ 'a.txt': 'a', 'b.txt': 'b' });
-      expect((await runner.readOutputs())['artifact-id']).toBeTruthy();
+      const stored = await findInRun('merged-artifacts.zip');
+      expect((await runner.readOutputs())['artifact-id']).toBe(stored.id);
       // Each is tried, so one refusal doesn't keep the rest.
       expect((await namesInRun()).toSorted()).toEqual(['build-b.zip', 'merged-artifacts.zip']);
       expect(requireTarget().goneLinkStatuses).toContain(
@@ -660,10 +662,28 @@ describe.each(TARGET_KINDS)('merging, against %s', kind => {
     it('in the same attempt, succeeds with the artifact already there, as the same files make the same zip', async () => {
       expectSucceeded(await runAction());
       const first = await runner.readOutputs();
-      await writeFile(runner.outputPath, '');
+      // Every entry carries the fixed DOS epoch (1980-01-01 00:00:00), so a later run hashes identically.
+      const archive = await fromBufferPromise(
+        Buffer.from(await bytesOf(await findInRun('merged-artifacts.zip'))),
+      );
+      try {
+        const timestamps: { name: string; date: number; time: number }[] = [];
+        for await (const entry of archive.eachEntry()) {
+          timestamps.push({
+            name: entry.fileName,
+            date: entry.lastModFileDate,
+            time: entry.lastModFileTime,
+          });
+        }
+        expect(timestamps).toEqual([
+          { name: 'a.txt', date: 0x0021, time: 0 },
+          { name: 'b.txt', date: 0x0021, time: 0 },
+        ]);
+      } finally {
+        archive.close();
+      }
 
-      // A step run twice, or retried by a wrapper, much later than the first.
-      await new Promise(resolve => setTimeout(resolve, 2_500));
+      await writeFile(runner.outputPath, '');
       expectSucceeded(await runAction());
 
       expect(await runner.readOutputs()).toEqual(first);

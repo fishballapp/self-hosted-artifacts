@@ -195,14 +195,18 @@ describe('findFilesToUpload', () => {
   it.effect('follows a symlink, drops a broken one, and stops at a cycle', () =>
     Effect.gen(function* () {
       const dir = join(root, 'links');
-      yield* Effect.promise(async () => {
-        await mkdir(join(dir, 'real'), { recursive: true });
-        await writeFile(join(dir, 'real', 'file.txt'), 'x');
-        await symlink(join(dir, 'real', 'file.txt'), join(dir, 'to-file.txt'));
-        await symlink(join(dir, 'real'), join(dir, 'to-folder'));
-        await symlink(join(dir, 'nowhere'), join(dir, 'broken'));
-        await symlink(dir, join(dir, 'real', 'cycle'));
-      });
+      yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          await mkdir(join(dir, 'real'), { recursive: true });
+          await writeFile(join(dir, 'real', 'file.txt'), 'x');
+          await symlink(join(dir, 'real', 'file.txt'), join(dir, 'to-file.txt'));
+          await symlink(join(dir, 'real'), join(dir, 'to-folder'));
+          await symlink(join(dir, 'nowhere'), join(dir, 'broken'));
+          await symlink(dir, join(dir, 'real', 'cycle'));
+          return dir;
+        }),
+        createdDir => Effect.promise(() => rm(createdDir, { recursive: true, force: true })),
+      );
       expect((yield* find(['<root>/links'])).files).toEqual([
         'links/real/file.txt',
         'links/to-file.txt',

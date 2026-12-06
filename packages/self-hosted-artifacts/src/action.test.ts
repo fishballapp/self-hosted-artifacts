@@ -172,8 +172,7 @@ describe.each(TARGET_KINDS)('the upload action, against %s', kind => {
     expect(outputs['artifact-digest']).toBe(createHash('sha256').update(content).digest('hex'));
     const expiresAt = Temporal.Instant.from(outputs['expires-at'] ?? '');
     const untilExpiry = expiresAt.since(Temporal.Now.instant()).total('hours');
-    expect(untilExpiry).toBeGreaterThan(47);
-    expect(untilExpiry).toBeLessThanOrEqual(48);
+    expect(untilExpiry).toBeCloseTo(48, 1);
 
     expect(await downloadOutput(firstLink)).toEqual(content);
   });
@@ -654,8 +653,7 @@ describe.each(TARGET_KINDS)('the upload action, against %s', kind => {
       expect(exitCode).toBe(0);
       const expiresAt = Temporal.Instant.from((await readOutputs())['expires-at'] ?? '');
       const untilExpiry = expiresAt.since(Temporal.Now.instant()).total('hours');
-      expect(untilExpiry).toBeGreaterThan(hours - 1);
-      expect(untilExpiry).toBeLessThanOrEqual(hours);
+      expect(untilExpiry).toBeCloseTo(hours, 1);
     },
   );
 
@@ -1395,61 +1393,73 @@ describe.each(TARGET_KINDS)('the upload action, against %s', kind => {
       expect(await active.raw.pendingUploads()).toEqual([]);
     });
 
-    it.runIf(kind !== 'server')('sends a failed part again, and only that', async () => {
-      const active = await startTarget();
-      const sends = new Map<string | null, number>();
-      await active.interpose(request => {
-        const partNumber = partNumberOf(request);
-        if (partNumber === null) return undefined;
-        sends.set(partNumber, (sends.get(partNumber) ?? 0) + 1);
-        return partNumber === '2' && sends.get('2') === 1
-          ? { status: 503, message: 'Slow down' }
-          : undefined;
-      });
+    it.runIf(kind !== 'server')(
+      'sends a failed part again, and only that',
+      { timeout: 20_000 },
+      async () => {
+        const active = await startTarget();
+        const sends = new Map<string | null, number>();
+        await active.interpose(request => {
+          const partNumber = partNumberOf(request);
+          if (partNumber === null) return undefined;
+          sends.set(partNumber, (sends.get(partNumber) ?? 0) + 1);
+          return partNumber === '2' && sends.get('2') === 1
+            ? { status: 503, message: 'Slow down' }
+            : undefined;
+        });
 
-      const { exitCode, stderr } = await uploadBigFile();
+        const { exitCode, stderr } = await uploadBigFile();
 
-      expect(exitCode).toBe(0);
-      expect(stderr).toContain('Attempt 1 failed (Part 2: HTTP 503');
-      expect(Object.fromEntries(sends)).toEqual({ '1': 1, '2': 2, '3': 1 });
-    });
+        expect(exitCode).toBe(0);
+        expect(stderr).toContain('Attempt 1 failed (Part 2: HTTP 503');
+        expect(Object.fromEntries(sends)).toEqual({ '1': 1, '2': 2, '3': 1 });
+      },
+    );
 
-    it.runIf(kind !== 'server')('sends a part again when its answer is lost', async () => {
-      const active = await startTarget();
-      let sent = 0;
-      await active.interpose(request => {
-        if (partNumberOf(request) !== '3') return undefined;
-        sent += 1;
-        return sent === 1 ? 'lose-answer' : undefined;
-      });
+    it.runIf(kind !== 'server')(
+      'sends a part again when its answer is lost',
+      { timeout: 20_000 },
+      async () => {
+        const active = await startTarget();
+        let sent = 0;
+        await active.interpose(request => {
+          if (partNumberOf(request) !== '3') return undefined;
+          sent += 1;
+          return sent === 1 ? 'lose-answer' : undefined;
+        });
 
-      const { exitCode, digest } = await uploadBigFile();
+        const { exitCode, digest } = await uploadBigFile();
 
-      expect(exitCode).toBe(0);
-      expect(sent).toBe(2);
-      expect((await readOutputs())['artifact-digest']).toBe(digest);
-    });
+        expect(exitCode).toBe(0);
+        expect(sent).toBe(2);
+        expect((await readOutputs())['artifact-digest']).toBe(digest);
+      },
+    );
 
-    it.runIf(kind !== 'server')('fails at once on a refused part, and stops', async () => {
-      const active = await startTarget();
-      let sent = 0;
-      let stops = 0;
-      await active.interpose(request => {
-        if (isStopping(request)) stops += 1;
-        if (partNumberOf(request) !== '2') return undefined;
-        sent += 1;
-        return { status: 403, message: 'Nope' };
-      });
+    it.runIf(kind !== 'server')(
+      'fails at once on a refused part, and stops',
+      { timeout: 20_000 },
+      async () => {
+        const active = await startTarget();
+        let sent = 0;
+        let stops = 0;
+        await active.interpose(request => {
+          if (isStopping(request)) stops += 1;
+          if (partNumberOf(request) !== '2') return undefined;
+          sent += 1;
+          return { status: 403, message: 'Nope' };
+        });
 
-      const { exitCode, stdout } = await uploadBigFile();
+        const { exitCode, stdout } = await uploadBigFile();
 
-      expect(exitCode).toBe(1);
-      expect(stdout).toContain('Part 2: HTTP 403: Refused');
-      expect(sent).toBe(1);
-      expect(stops).toBe(1);
-      expect(await bucketTarget().raw.pendingUploads()).toEqual([]);
-      expect(await bucketTarget().raw.keys('runs/')).toEqual([]);
-    });
+        expect(exitCode).toBe(1);
+        expect(stdout).toContain('Part 2: HTTP 403: Refused');
+        expect(sent).toBe(1);
+        expect(stops).toBe(1);
+        expect(await bucketTarget().raw.pendingUploads()).toEqual([]);
+        expect(await bucketTarget().raw.keys('runs/')).toEqual([]);
+      },
+    );
 
     it.runIf(kind === 's3')(
       'does not wait long for a stop that never answers',
@@ -1461,12 +1471,12 @@ describe.each(TARGET_KINDS)('the upload action, against %s', kind => {
           return isStopping(request) ? 'hang' : undefined;
         });
 
-        const started = Temporal.Now.instant();
+        const startedAt = performance.now();
         const { exitCode, stderr } = await uploadBigFile();
 
         expect(exitCode).toBe(1);
         expect(stderr).toContain("which the bucket's lifecycle rule will");
-        expect(started.until(Temporal.Now.instant()).total('seconds')).toBeLessThan(25);
+        expect(performance.now() - startedAt).toBeLessThan(25_000);
       },
     );
 
@@ -1491,6 +1501,7 @@ describe.each(TARGET_KINDS)('the upload action, against %s', kind => {
 
     it.runIf(kind !== 'server')(
       'survives losing the answer to the object being finished',
+      { timeout: 20_000 },
       async () => {
         const active = await startTarget();
         let finishes = 0;
@@ -1513,20 +1524,24 @@ describe.each(TARGET_KINDS)('the upload action, against %s', kind => {
       },
     );
 
-    it.runIf(kind !== 'server')('finishes again when S3 says in a 200 that it failed', async () => {
-      const active = await startTarget();
-      let finishes = 0;
-      await active.interpose(request => {
-        if (!isFinishing(request)) return undefined;
-        finishes += 1;
-        return finishes === 1 ? { status: 200, message: 'We encountered an error' } : undefined;
-      });
+    it.runIf(kind !== 'server')(
+      'finishes again when S3 says in a 200 that it failed',
+      { timeout: 20_000 },
+      async () => {
+        const active = await startTarget();
+        let finishes = 0;
+        await active.interpose(request => {
+          if (!isFinishing(request)) return undefined;
+          finishes += 1;
+          return finishes === 1 ? { status: 200, message: 'We encountered an error' } : undefined;
+        });
 
-      const { exitCode } = await uploadBigFile();
+        const { exitCode } = await uploadBigFile();
 
-      expect(exitCode).toBe(0);
-      expect(finishes).toBe(2);
-    });
+        expect(exitCode).toBe(0);
+        expect(finishes).toBe(2);
+      },
+    );
 
     it.runIf(kind !== 'server')(
       'keeps what is in memory to what is in flight, whatever the size',

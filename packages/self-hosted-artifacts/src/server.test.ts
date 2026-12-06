@@ -707,19 +707,15 @@ describe('an upload, step by step', () => {
     it('answers 404 to a try still arriving when the commit lands, leaving nothing of it', async () => {
       await startServer();
       const { id, url } = await sentBody();
+      const req = openRequest('PUT', url, { 'Content-Length': content.length });
       const late = new Promise<Answer>((resolve, reject) => {
-        const req = openRequest('PUT', url, { 'Content-Length': content.length });
         req.on('response', res => resolve(answerOf(res)));
         req.on('error', reject);
-        req.write(content.subarray(0, 8), () => {
-          void vi
-            .waitFor(async () => expect(await tempsOnDisk()).toHaveLength(2))
-            .then(async () => {
-              expect((await commit(id, 'a.apk', content)).status).toBe(201);
-              req.end(content.subarray(8));
-            });
-        });
       });
+      await new Promise<void>(resolve => req.write(content.subarray(0, 8), () => resolve()));
+      await vi.waitFor(async () => expect(await tempsOnDisk()).toHaveLength(2));
+      expect((await commit(id, 'a.apk', content)).status).toBe(201);
+      req.end(content.subarray(8));
 
       expect((await late).status).toBe(404);
       expect(await tempsOnDisk()).toEqual([]);
@@ -881,24 +877,24 @@ describe('an upload, step by step', () => {
   });
 
   describe('abandoned', () => {
-    const age = async (entry: string) => {
+    const setTempMtime = async (entry: string, instant: Temporal.Instant) => {
       // biome-ignore lint/plugin/no-date: node:fs utimes takes the mtime as a Date, so the Temporal instant converts here.
-      const modifiedAt = new Date(
-        Temporal.Now.instant().subtract({ minutes: Duration.toMinutes(UPLOAD_TIMEOUT) + 2 })
-          .epochMilliseconds,
-      );
+      const modifiedAt = new Date(instant.epochMilliseconds);
       await utimes(join(storeDir, 'tmp', entry), modifiedAt, modifiedAt);
     };
+
+    const age = (entry: string) =>
+      setTempMtime(entry, NOW.subtract({ minutes: Duration.toMinutes(UPLOAD_TIMEOUT) + 2 }));
 
     it.each([
       ['with no body', false],
       ['with its body', true],
     ])('is swept %s, and can no longer be committed', async (_, hasBody) => {
       await startServer();
-      now = Temporal.Now.instant();
       const { id, url } = await created('a.apk', content);
       if (hasBody) await send('PUT', url, { body: content });
       const fresh = await created('b.apk', content);
+      await setTempMtime(fresh.id, NOW);
       await age(id);
 
       expect(await sweep()).toMatchObject({ removedTemps: 1, removedArtifacts: 0 });
@@ -910,7 +906,6 @@ describe('an upload, step by step', () => {
 
     it('is swept with a body a crash left on its way', async () => {
       await startServer();
-      now = Temporal.Now.instant();
       const { id } = await created('a.apk', content);
       await writeFile(join(storeDir, 'tmp', `${id}.part`), 'partial');
       await age(id);
@@ -1578,13 +1573,12 @@ describe('the temp sweep', () => {
     await mkdir(join(storeDir, 'tmp', id));
     await writeFile(join(storeDir, 'tmp', id, 'data'), 'partial');
     // biome-ignore lint/plugin/no-date: node:fs utimes takes the mtime as a Date, so the Temporal instant converts here.
-    const modifiedAt = new Date(Temporal.Now.instant().subtract(age).epochMilliseconds);
+    const modifiedAt = new Date(NOW.subtract(age).epochMilliseconds);
     await utimes(join(storeDir, 'tmp', id), modifiedAt, modifiedAt);
   };
 
   it('removes a temp older than the request timeout, leaving a fresh one', async () => {
     await startServer();
-    now = Temporal.Now.instant();
     const timeoutMinutes = Duration.toMinutes(UPLOAD_TIMEOUT);
     await makeTemp('stale', { minutes: timeoutMinutes + 2 });
     await makeTemp('in-flight', { minutes: timeoutMinutes - 1 });
@@ -1596,13 +1590,17 @@ describe('the temp sweep', () => {
 
   it('leaves a real upload in flight alone', async () => {
     await startServer();
-    now = Temporal.Now.instant();
     const content = randomBytes(1024);
     const { id, url } = await created('slow.apk', content);
     const req = openRequest('PUT', url, { 'Content-Length': content.length });
     req.on('error', () => undefined);
     req.write(content.subarray(0, 8));
     await vi.waitFor(async () => expect(await tempsOnDisk()).toHaveLength(2));
+    // Pin the store clock to the filesystem's own timestamp on the freshly written temp entries.
+    const mtimes = await Promise.all(
+      (await tempsOnDisk()).map(async entry => (await stat(join(storeDir, 'tmp', entry))).mtimeMs),
+    );
+    now = Temporal.Instant.fromEpochMilliseconds(Math.ceil(Math.max(...mtimes)));
 
     expect(await sweep()).toMatchObject({ removedTemps: 0 });
     expect(await tempsOnDisk()).toHaveLength(2);
@@ -1847,8 +1845,7 @@ describe('the sweep', () => {
     await writeFile(join(storeDir, 'tmp', entry), 'partial');
     // biome-ignore lint/plugin/no-date: node:fs utimes takes the mtime as a Date, so the Temporal instant converts here.
     const modifiedAt = new Date(
-      Temporal.Now.instant().subtract({ minutes: Duration.toMinutes(UPLOAD_TIMEOUT) + 2 })
-        .epochMilliseconds,
+      NOW.subtract({ minutes: Duration.toMinutes(UPLOAD_TIMEOUT) + 2 }).epochMilliseconds,
     );
     await utimes(join(storeDir, 'tmp', entry), modifiedAt, modifiedAt);
   };
@@ -1915,7 +1912,6 @@ describe('the sweep', () => {
 
   it('removes what a crash left as a replacement name not yet moved into place', async () => {
     await startServer();
-    now = Temporal.Now.instant();
     await makeOldTemp(`${'a'.repeat(43)}.name`);
     expect(await sweep()).toMatchObject({ removedTemps: 1 });
     expect(await tempsOnDisk()).toEqual([]);
@@ -1992,7 +1988,6 @@ describe('the sweep', () => {
 
     it('sweeps what a crash left before a new record moved into place', async () => {
       await startServer();
-      now = Temporal.Now.instant();
       await makeOldTemp(`${'a'.repeat(43)}.repository`);
       expect(await sweep()).toMatchObject({ removedTemps: 1 });
       expect(await tempsOnDisk()).toEqual([]);
@@ -2001,10 +1996,14 @@ describe('the sweep', () => {
     it('is not rewritten by an upload that finds it right, leaving no temp', async () => {
       await startServer();
       await uploaded('a.apk', randomBytes(8));
-      const { mtimeMs } = await stat(recordFile());
-      await new Promise(resolve => setTimeout(resolve, 20));
+      // biome-ignore lint/plugin/no-date: node:fs utimes takes the mtime as a Date, so the Temporal instant converts here.
+      const sentinel = new Date(NOW.subtract({ hours: 1 }).epochMilliseconds);
+      await utimes(recordFile(), sentinel, sentinel);
+      const { ino, mtimeMs } = await stat(recordFile());
       await uploaded('b.apk', randomBytes(8));
-      expect((await stat(recordFile())).mtimeMs).toBe(mtimeMs);
+      const after = await stat(recordFile());
+      expect(after.ino).toBe(ino);
+      expect(after.mtimeMs).toBe(mtimeMs);
       expect(await tempsOnDisk()).toEqual([]);
     });
 

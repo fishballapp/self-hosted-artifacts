@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { convertV4MiniflareOptions, type Json, Miniflare } from 'miniflare';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { WORKER } from '../tsdown.config.ts';
@@ -23,16 +23,15 @@ const ABSENT_ID = 'A'.repeat(43);
 const NETWORK = `
 let jwksFetches = 0;
 export default {
-  async fetch(request, { JWKS, JWKS_DELAY_MS, BUCKET_DELAY_MS }) {
+  async fetch(request, { JWKS, JWKS_URL }) {
     const { hostname, pathname } = new URL(request.url);
     if (pathname === '/jwks-fetches') return Response.json(jwksFetches);
     if (request.headers.has('traceparent')) return new Response('A trace header', { status: 400 });
     if (hostname === 'token.actions.githubusercontent.com') {
       jwksFetches += 1;
-      await scheduler.wait(JWKS_DELAY_MS);
+      if (JWKS_URL !== '') return fetch(JWKS_URL);
       return Response.json(JSON.parse(JWKS));
     }
-    await scheduler.wait(BUCKET_DELAY_MS);
     return fetch(request);
   },
 };`;
@@ -98,20 +97,20 @@ describe('the built Worker, in workerd', { timeout: 30_000 }, () => {
     AWS_SECRET_ACCESS_KEY: FAKE_SECRET_ACCESS_KEY,
   };
 
+  const exportJwks = async () => ({
+    keys: [{ ...(await crypto.subtle.exportKey('jwk', keys.publicKey)), kid: KID }],
+  });
+
   /** One isolate, so everything sent to it shares what a real one's requests would. */
   const startWorker = async ({
     bindings,
-    jwksDelayMs = 0,
-    bucketDelayMs = 0,
+    jwksUrl = '',
   }: {
     bindings: Record<string, Json>;
-    jwksDelayMs?: number;
-    bucketDelayMs?: number;
+    jwksUrl?: string;
   }) => {
     const logs: string[] = [];
-    const jwks = {
-      keys: [{ ...(await crypto.subtle.exportKey('jwk', keys.publicKey)), kid: KID }],
-    };
+    const jwks = await exportJwks();
     const miniflare = new Miniflare(
       convertV4MiniflareOptions({
         handleStructuredLogs: ({ message }) => logs.push(message),
@@ -132,8 +131,7 @@ describe('the built Worker, in workerd', { timeout: 30_000 }, () => {
             script: NETWORK,
             bindings: {
               JWKS: JSON.stringify(jwks),
-              JWKS_DELAY_MS: jwksDelayMs,
-              BUCKET_DELAY_MS: bucketDelayMs,
+              JWKS_URL: jwksUrl,
             },
           },
         ],
@@ -201,17 +199,51 @@ describe('the built Worker, in workerd', { timeout: 30_000 }, () => {
     return { id: upload.id, url: upload.url, stored: JSON.parse(committed.text) };
   };
 
+  /** A loopback proxy whose caller chooses when requests reach the bucket, to force real overlap. */
+  const startGatedProxy = async (origin: string, beforeForward: () => Promise<void>) => {
+    const backend = new URL(origin);
+    const proxy = createServer((req, res) => {
+      if (req.url === '/') return void res.writeHead(404).end();
+      req.pause();
+      void (async () => {
+        try {
+          await beforeForward();
+          const forward = httpRequest(
+            {
+              host: backend.hostname,
+              port: backend.port,
+              method: req.method,
+              path: req.url,
+              headers: req.headers,
+            },
+            answer => {
+              answer.on('error', () => res.destroy());
+              res.writeHead(answer.statusCode ?? 500, answer.headers);
+              answer.pipe(res);
+            },
+          );
+          forward.on('error', () => {
+            if (!res.headersSent) res.destroy();
+          });
+          req.pipe(forward);
+        } catch {
+          res.destroy();
+        }
+      })();
+      return undefined;
+    });
+    stops.push(() => closeServer(proxy));
+    return listenOnLoopback(proxy);
+  };
+
   describe('with a bucket', () => {
-    const startOverFake = async (
-      options: { jwksDelayMs?: number; bucketDelayMs?: number } = {},
-    ) => {
+    const startOverFake = async () => {
       const fake = await startFakeBucket();
       const worker = await startWorker({
         bindings: {
           SELF_HOSTED_ARTIFACTS_CONFIG: JSON.stringify(configOf(fake.endpoint)),
           ...CREDENTIALS,
         },
-        ...options,
       });
       return { fake, worker };
     };
@@ -377,23 +409,116 @@ describe('the built Worker, in workerd', { timeout: 30_000 }, () => {
      * its own in flight. So all of these need keys at once, and the first to finish has no work left.
      */
     it('answers requests that all need the signing keys at once', async () => {
-      const { worker } = await startOverFake({ jwksDelayMs: 200, bucketDelayMs: 200 });
+      const fake = await startFakeBucket();
+      const jwksBody = JSON.stringify(await exportJwks());
+      let expectedJwks = 4;
+      let jwksArrived = 0;
+      const allJwksArrived = Promise.withResolvers<void>();
+      const releaseJwksIfReady = () => {
+        if (jwksArrived >= expectedJwks) allJwksArrived.resolve();
+      };
+      const jwksServer = createServer((req, res) => {
+        if (req.url === '/') return void res.writeHead(404).end();
+        jwksArrived += 1;
+        releaseJwksIfReady();
+        void (async () => {
+          await allJwksArrived.promise;
+          if (!res.destroyed) {
+            res.writeHead(200, { 'content-type': 'application/json' }).end(jwksBody);
+          }
+        })();
+        return undefined;
+      });
+      const jwksUrl = `${await listenOnLoopback(jwksServer)}/jwks`;
+      let bucketArrived = 0;
+      const allBucketsArrived = Promise.withResolvers<void>();
+      const releaseBuckets = Promise.withResolvers<void>();
+      stops.push(async () => {
+        allJwksArrived.resolve();
+        allBucketsArrived.resolve();
+        releaseBuckets.resolve();
+        await closeServer(jwksServer);
+      });
+      const proxyEndpoint = await startGatedProxy(fake.endpoint, async () => {
+        bucketArrived += 1;
+        if (bucketArrived === 3) allBucketsArrived.resolve();
+        await releaseBuckets.promise;
+      });
+      const worker = await startWorker({
+        bindings: {
+          SELF_HOSTED_ARTIFACTS_CONFIG: JSON.stringify(configOf(proxyEndpoint)),
+          ...CREDENTIALS,
+        },
+        jwksUrl,
+      });
+
       const wrongAudience = await signToken({ aud: 'something-else' });
       const token = await signToken();
-      const [refused, ...verified] = await Promise.all([
-        worker.request('/artifacts', { token: wrongAudience }),
+      const refusedPromise = worker.request('/artifacts', { token: wrongAudience });
+      // Do not deadlock if an audience mismatch is ever rejected before fetching JWKS.
+      void refusedPromise.finally(() => {
+        expectedJwks = 3;
+        releaseJwksIfReady();
+      });
+      const verifiedPromises = [
         worker.request(`/uploads?${declarationOf(body)}`, { method: 'POST', token }),
         worker.request('/artifacts', { token }),
         worker.request('/artifacts', { token }),
-      ]);
-      expect(refused?.status).toBe(401);
+      ];
+      let waitingForBuckets = true;
+      const earlyVerified = Promise.withResolvers<never>();
+      void earlyVerified.promise.catch(() => undefined);
+      for (const promise of verifiedPromises) {
+        void promise.then(
+          response => {
+            if (!waitingForBuckets) return;
+            earlyVerified.reject(
+              new Error(
+                `verified request settled before all bucket calls arrived (status=${String(response.status)}, arrived=${String(bucketArrived)}, body=${response.text})`,
+              ),
+            );
+          },
+          error => {
+            if (!waitingForBuckets) return;
+            earlyVerified.reject(error);
+          },
+        );
+      }
+      // Let the 401 finish completely while all three verified requests still hold bucket I/O open.
+      const refused = await refusedPromise;
+      try {
+        await Promise.race([allBucketsArrived.promise, earlyVerified.promise]);
+      } finally {
+        waitingForBuckets = false;
+        releaseBuckets.resolve();
+      }
+      const verified = await Promise.all(verifiedPromises);
+
+      expect(refused.status).toBe(401);
       expect(verified.map(({ status }) => status)).toEqual([201, 200, 200]);
     });
 
     it('answers many at once with the keys in place, each with its own', async () => {
-      const { worker } = await startOverFake({ bucketDelayMs: 20 });
+      const fake = await startFakeBucket();
+      let isGating = false;
+      let arrived = 0;
+      const allArrived = Promise.withResolvers<void>();
+      stops.push(async () => allArrived.resolve());
+      const proxyEndpoint = await startGatedProxy(fake.endpoint, async () => {
+        if (!isGating) return;
+        arrived += 1;
+        if (arrived >= 24) allArrived.resolve();
+        await allArrived.promise;
+      });
+      const worker = await startWorker({
+        bindings: {
+          SELF_HOSTED_ARTIFACTS_CONFIG: JSON.stringify(configOf(proxyEndpoint)),
+          ...CREDENTIALS,
+        },
+      });
       const token = await signToken();
       const { id } = await uploadThrough(worker, token);
+      isGating = true;
       const answers = await Promise.all(
         Array.from({ length: 24 }, (_, index) => {
           if (index % 3 === 0) return worker.request(`/${id}/a.apk`);

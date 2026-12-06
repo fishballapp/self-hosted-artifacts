@@ -201,7 +201,7 @@ describe('a server in front of a bucket', () => {
         path,
         credentials,
         region,
-        nowMs: Date.now() - 120_000,
+        nowMs: Temporal.Instant.from('2020-01-01T00:00:00Z').epochMilliseconds,
         expiresInSeconds: 60,
       });
       const response = await fetch(`http://${host}${encodeS3Path(path)}?${search}`, {
@@ -298,19 +298,36 @@ describe('a server in front of a bucket', () => {
     it("doesn't bring back a name deleted, with its data, after losing that answer", async () => {
       const upload = await create('the build');
       expect((await send(upload, 'the build')).ok).toBe(true);
-      await target.interpose(({ method, url }) =>
-        method === 'PUT' && url?.includes('/runs/') === true ? 'lose-answer' : undefined,
-      );
+      let hasLostCommit = false;
+      let hasDeletedMeanwhile = false;
+      let meanwhileError: unknown;
+      await target.interpose(({ method, url = '' }) => {
+        if (!url.includes('/runs/')) return undefined;
+        if (method === 'PUT' && !hasLostCommit) {
+          hasLostCommit = true;
+          return 'lose-answer';
+        }
+        if (method === 'GET' && hasLostCommit && !hasDeletedMeanwhile) {
+          hasDeletedMeanwhile = true;
+          return (async () => {
+            try {
+              expect((await target.raw.send('HEAD', nameKeyOf())).status).toBe(200);
+              await target.raw.send('DELETE', nameKeyOf());
+              await target.raw.send('DELETE', dataKeyOf(upload));
+            } catch (error) {
+              meanwhileError = error;
+              throw error;
+            }
+            return undefined;
+          })();
+        }
+        return undefined;
+      });
 
-      const committing = commit(upload.id, 'the build');
-      await vi.waitFor(
-        async () => expect((await target.raw.send('HEAD', nameKeyOf())).status).toBe(200),
-        { interval: 10, timeout: 900 },
-      );
-      await target.raw.send('DELETE', nameKeyOf());
-      await target.raw.send('DELETE', dataKeyOf(upload));
-
-      expect((await committing).status).toBe(404);
+      const response = await commit(upload.id, 'the build');
+      if (meanwhileError !== undefined) throw meanwhileError;
+      expect(hasDeletedMeanwhile).toBe(true);
+      expect(response.status).toBe(404);
       expect(await target.raw.keys('runs/')).toEqual([]);
     });
 
@@ -354,7 +371,7 @@ describe('a server in front of a bucket', () => {
       const days = Temporal.Instant.from(artifact.expiresAt)
         .since(Temporal.Now.instant())
         .total('days');
-      expect(Math.ceil(days)).toBe(30);
+      expect(days).toBeCloseTo(30, 1);
     });
   });
 

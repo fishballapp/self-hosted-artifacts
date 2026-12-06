@@ -100,9 +100,12 @@ describe('self-hosted-artifacts', () => {
     });
     try {
       const port = await new Promise<string>((resolve, reject) => {
+        let output = '';
         child.once('exit', code => reject(new Error(`bin exited with ${code}`)));
         child.stdout.setEncoding('utf8').on('data', (text: string) => {
-          const match = /Listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(text);
+          output += text;
+          // Require a non-digit after the port so a chunk boundary cannot truncate it.
+          const match = /Listening on http:\/\/127\.0\.0\.1:(\d+)(?=\D)/.exec(output);
           if (match?.[1] !== undefined) resolve(match[1]);
         });
       });
@@ -110,7 +113,11 @@ describe('self-hosted-artifacts', () => {
       await use({ child, port: Number(port) });
     } finally {
       child.removeAllListeners('exit');
-      child.kill('SIGKILL');
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit');
+        child.kill('SIGKILL');
+        await exited;
+      }
       await rm(dir, { recursive: true, force: true });
     }
   };
@@ -184,7 +191,7 @@ describe('self-hosted-artifacts', () => {
           child.once('exit', code => reject(new Error(`bin exited with ${code}`)));
           child.stdout.setEncoding('utf8').on('data', (text: string) => {
             logged.push(text);
-            const match = /Listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(text);
+            const match = /Listening on http:\/\/127\.0\.0\.1:(\d+)(?=\D)/.exec(logged.join(''));
             if (match?.[1] !== undefined) resolve(match[1]);
           });
         });
@@ -193,7 +200,11 @@ describe('self-hosted-artifacts', () => {
         expect(logged.join('')).not.toContain('sweep');
       } finally {
         child.removeAllListeners('exit');
-        child.kill('SIGKILL');
+        if (child.exitCode === null && child.signalCode === null) {
+          const exited = once(child, 'exit');
+          child.kill('SIGKILL');
+          await exited;
+        }
         await rm(dir, { recursive: true, force: true });
       }
     });
@@ -232,7 +243,6 @@ describe('self-hosted-artifacts', () => {
           const size = 2 ** 30;
           await writeFile(join(artifact, 'data'), '');
           await truncate(join(artifact, 'data'), size);
-          const expiresAt = Temporal.Now.instant().add({ hours: 1 }).toString();
           await writeFile(
             join(artifact, 'meta.json'),
             JSON.stringify({
@@ -243,7 +253,7 @@ describe('self-hosted-artifacts', () => {
               name: 'a',
               size,
               digest: 'unchecked',
-              expiresAt,
+              expiresAt: '2100-01-01T00:00:00Z',
             }),
           );
           const names = join(dir, 'runs', '7', '100', '1');

@@ -20,6 +20,7 @@ vi.mock('./protocol.ts', async importOriginal => ({
 }));
 
 const MIB = 1024 ** 2;
+const NOW = Temporal.Instant.from('2026-06-01T12:00:00Z');
 
 describe('reading a file to send', () => {
   let directory: string;
@@ -109,7 +110,7 @@ describe('sending parts', () => {
   const send = async (
     file: FileToSend,
     { onPut = () => undefined }: { onPut?: (url: string) => void } = {},
-    now: { instant: Temporal.Instant } = { instant: Temporal.Now.instant() },
+    now: { instant: Temporal.Instant } = { instant: NOW },
   ) => {
     const signings: (readonly PartToSign[])[] = [];
     const puts: string[] = [];
@@ -164,7 +165,7 @@ describe('sending parts', () => {
   });
 
   it('signs a part again once its batch is old, rather than send it on a URL about to expire', async () => {
-    const now = { instant: Temporal.Now.instant() };
+    const now = { instant: NOW };
     const { signings, puts } = await send(
       fileOf(8),
       {
@@ -178,7 +179,7 @@ describe('sending parts', () => {
     expect(signings.slice(1).every(batch => batch.length === 1)).toBe(true);
     expect(signings.length).toBeGreaterThan(1);
     const lastPart = puts.find(url => url.includes('/8?'));
-    expect(lastPart).not.toContain('signing=1');
+    expect(lastPart).toMatch(/\/8\?signing=[2-9]\d*$/u);
   });
 
   it('refuses a file not read to go in parts', async () => {

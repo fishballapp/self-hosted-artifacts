@@ -6,19 +6,28 @@ import {
   chmod,
   lstat,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
+  rm,
   stat,
   symlink,
   truncate,
   writeFile,
 } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem';
 import * as NodeServices from '@effect/platform-node/NodeServices';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from '@effect/vitest';
+import * as ConfigProvider from 'effect/ConfigProvider';
+import * as Deferred from 'effect/Deferred';
 import * as Effect from 'effect/Effect';
+import * as Fiber from 'effect/Fiber';
+import * as FileSystem from 'effect/FileSystem';
+import * as Layer from 'effect/Layer';
 import { deflateSync, strToU8, zipSync } from 'fflate';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { DOWNLOAD_ACTION } from '../tsdown.config.ts';
 import {
   AUDIENCE,
@@ -31,7 +40,10 @@ import {
   TARGET_KINDS,
   UNUSUAL_NAME,
 } from './action-harness.ts';
+import { placeArtifacts } from './download.ts';
+import { ArtifactTarget } from './target.ts';
 import { closeServer, listenOnLoopback } from './test-support.ts';
+import type { ListedArtifact } from './transport.ts';
 import { zipFiles } from './zip.ts';
 
 let ACTION: string;
@@ -235,6 +247,15 @@ describe.each(TARGET_KINDS)('downloading, against %s', kind => {
       await storeZipOfFile('tool', source, runner.rootDir);
       expectSucceeded(await runAction({ INPUT_NAME: 'tool', INPUT_PATH: destination }));
       expect((await stat(join(destination, 'run.sh'))).mode & 0o7777).toBe(0o755);
+
+      // Encode setuid, setgid and sticky bits directly in the Unix mode of the zip entry.
+      await store(
+        'privileged.zip',
+        zipSync({ 'suid.sh': [strToU8('x'), { os: 3, attrs: (0o107755 << 16) >>> 0 }] }),
+      );
+      const stripped = join(runner.rootDir, 'stripped');
+      expectSucceeded(await runAction({ INPUT_NAME: 'privileged', INPUT_PATH: stripped }));
+      expect((await stat(join(stripped, 'suid.sh'))).mode & 0o7777).toBe(0o755);
     });
 
     it('makes the empty folders a zip holds', async () => {
@@ -746,6 +767,14 @@ syncBuiltinESMExports();`,
       expect(stdout).toContain('Give exactly one of server-url and s3-bucket');
     });
 
+    it('refuses a path with a line break, so it cannot inject another output', async () => {
+      await startTarget();
+      const { exitCode, stdout } = await runAction({ INPUT_PATH: `${destination}\nowned=1` });
+      expect(exitCode).toBe(1);
+      expect(stdout).toContain('path has a line break');
+      expect(existsSync(runner.outputPath)).toBe(false);
+    });
+
     it.runIf(kind === 'server')(
       'asks for the id-token permission when the runner gave no token vars',
       async () => {
@@ -1030,27 +1059,6 @@ syncBuiltinESMExports();`,
       expect(existsSync(destination)).toBe(false);
     });
 
-    it('takes one at a time what a disk could fold into one folder', async () => {
-      const zip = zipSync({ 'result.txt': strToU8('x') });
-      const { artifacts } = fakeListing({ 'caf\u00e9.zip': zip, 'cafe\u0301.zip': zip });
-      let reading = 0;
-      let mostReading = 0;
-      serverUrl = await runner.useFakeServer(
-        createServer((req, res) => {
-          if (req.url?.startsWith('/artifacts')) return void res.end(JSON.stringify({ artifacts }));
-          reading += 1;
-          mostReading = Math.max(mostReading, reading);
-          setTimeout(() => {
-            reading -= 1;
-            res.end(zip);
-          }, 100);
-        }),
-      );
-      const { exitCode } = await runAction({ INPUT_PATH: destination });
-      expect(exitCode).toBe(0);
-      expect(mostReading).toBe(1);
-    });
-
     it('is cut off once it sends more than it listed, and not retried', async () => {
       const { artifacts } = fakeListing({ 'a.bin': strToU8('short') });
       let fetches = 0;
@@ -1111,7 +1119,9 @@ syncBuiltinESMExports();`,
       const { exitCode, stdout, stderr } = await runAction({ INPUT_PATH: destination });
       expect(exitCode).toBe(1);
       expect(requests).toBe(4);
-      expect(seen.size).toBeGreaterThanOrEqual(1);
+      expect(runner.tokenRequests).toHaveLength(4);
+      expect(seen.size).toBe(4);
+      expect([...seen].every(header => header?.startsWith('Bearer ') === true)).toBe(true);
       expect(stdout).toContain('::error::Unable to download artifact(s): boom');
       expect(stdout).not.toMatch(/^::warning::/m);
       expect(stderr).not.toMatch(/^::warning::/m);
@@ -1234,8 +1244,9 @@ syncBuiltinESMExports();`,
         [
           'a body cut short',
           (_req, res) => {
-            res.writeHead(200, { 'content-length': content.length }).write('the');
-            setTimeout(() => res.destroy(), 10);
+            res.writeHead(200, { 'content-length': content.length }).write('the', () => {
+              res.destroy();
+            });
           },
           /The download failed/u,
         ],
@@ -1551,4 +1562,148 @@ syncBuiltinESMExports();`,
       },
     );
   });
+});
+
+describe('folder-folding concurrency', () => {
+  const artifactFor = (name: string, size: number, digest: string): ListedArtifact => ({
+    id: 'a'.repeat(43),
+    name,
+    size,
+    digest,
+    expiresAt: '2100-01-01T00:00:00Z',
+    links: { home: 'http://127.0.0.1:1/never' },
+    repositoryId: '7',
+    runId: '100',
+    runAttempt: '1',
+  });
+
+  const makeWorkDirs = Effect.gen(function* () {
+    const root = yield* Effect.acquireRelease(
+      Effect.promise(() => mkdtemp(join(tmpdir(), 'self-hosted-artifacts-fold-'))),
+      directory => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+    );
+    const tempDir = join(root, 'tmp');
+    const outDir = join(root, 'out');
+    yield* Effect.promise(() => mkdir(tempDir));
+    return { tempDir, outDir };
+  });
+
+  it.effect.each<[string, readonly [string, string]]>([
+    ['Unicode-equivalent names', ['caf\u00e9.zip', 'cafe\u0301.zip']],
+    ['case-equivalent names', ['Build.zip', 'build.zip']],
+  ])('takes one at a time for %s, which a disk could fold into one folder', ([_, names]) =>
+    Effect.gen(function* () {
+      const [firstName, secondName] = names;
+      const { tempDir, outDir } = yield* makeWorkDirs;
+      const zip = zipSync({ 'result.txt': strToU8('x') });
+      const digest = sha256(zip);
+      let tempFilesOpened = 0;
+      const started: string[] = [];
+      const firstStarted = yield* Deferred.make<void>();
+      const releaseFirst = yield* Deferred.make<void>();
+      const countingFs = Layer.effect(
+        FileSystem.FileSystem,
+        Effect.map(FileSystem.FileSystem, fs =>
+          FileSystem.FileSystem.of({
+            ...fs,
+            makeTempFileScoped: options =>
+              Effect.sync(() => {
+                tempFilesOpened += 1;
+              }).pipe(Effect.andThen(fs.makeTempFileScoped(options))),
+          }),
+        ),
+      ).pipe(Layer.provide(NodeFileSystem.layer));
+      const targetLayer = Layer.succeed(ArtifactTarget, {
+        ready: Effect.void,
+        send: () => Effect.die('unused'),
+        list: () => Effect.die('unused'),
+        remove: () => Effect.die('unused'),
+        fetch: ({ artifact, target }) =>
+          Effect.gen(function* () {
+            started.push(artifact.name);
+            if (artifact.name === firstName) {
+              yield* Deferred.succeed(firstStarted, undefined);
+              yield* Deferred.await(releaseFirst);
+            }
+            yield* Effect.promise(() => writeFile(target, zip));
+            return digest;
+          }),
+      });
+      const fiber = yield* placeArtifacts({
+        artifacts: [
+          artifactFor(firstName, zip.length, digest),
+          artifactFor(secondName, zip.length, digest),
+        ],
+        root: outDir,
+        isOneFolder: false,
+        skipDecompress: false,
+        digestMismatch: 'error',
+        warn: () => Effect.void,
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            targetLayer,
+            countingFs,
+            ConfigProvider.layer(ConfigProvider.fromUnknown({ RUNNER_TEMP: tempDir })),
+          ),
+        ),
+        Effect.forkChild,
+      );
+
+      yield* Deferred.await(firstStarted);
+      for (let tick = 0; tick < 5; tick += 1) yield* Effect.yieldNow;
+      expect(tempFilesOpened).toBe(1);
+      expect(started).toEqual([firstName]);
+
+      yield* Deferred.succeed(releaseFirst, undefined);
+      yield* Fiber.join(fiber);
+      expect(started).toEqual([firstName, secondName]);
+      expect(yield* Effect.promise(() => readdir(tempDir))).toEqual([]);
+    }),
+  );
+
+  it.effect('downloads distinct folders concurrently', () =>
+    Effect.gen(function* () {
+      const { tempDir, outDir } = yield* makeWorkDirs;
+      const zip = zipSync({ 'result.txt': strToU8('x') });
+      const digest = sha256(zip);
+      let inFlight = 0;
+      const bothInFlight = yield* Deferred.make<void>();
+      const targetLayer = Layer.succeed(ArtifactTarget, {
+        ready: Effect.void,
+        send: () => Effect.die('unused'),
+        list: () => Effect.die('unused'),
+        remove: () => Effect.die('unused'),
+        fetch: ({ target }) =>
+          Effect.gen(function* () {
+            inFlight += 1;
+            if (inFlight === 2) yield* Deferred.succeed(bothInFlight, undefined);
+            yield* Deferred.await(bothInFlight);
+            yield* Effect.promise(() => writeFile(target, zip));
+            return digest;
+          }),
+      });
+      yield* placeArtifacts({
+        artifacts: [
+          artifactFor('alpha.zip', zip.length, digest),
+          artifactFor('beta.zip', zip.length, digest),
+        ],
+        root: outDir,
+        isOneFolder: false,
+        skipDecompress: false,
+        digestMismatch: 'error',
+        warn: () => Effect.void,
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            targetLayer,
+            NodeFileSystem.layer,
+            ConfigProvider.layer(ConfigProvider.fromUnknown({ RUNNER_TEMP: tempDir })),
+          ),
+        ),
+      );
+      expect(inFlight).toBe(2);
+      expect(yield* Effect.promise(() => readdir(tempDir))).toEqual([]);
+    }),
+  );
 });
