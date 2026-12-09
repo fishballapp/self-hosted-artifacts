@@ -128,7 +128,7 @@ const matches = (pattern: Pattern, item: string) =>
   pattern.minimatch.match(endsInGlobstar(pattern) && !pattern.isImplicit ? `${item}/` : item);
 
 const mayMatchBelow = ({ minimatch }: Pattern, item: string) =>
-  item === '/' || minimatch.matchOne(item.split('/'), minimatch.set[0] ?? [], true);
+  item === '/' || minimatch.match(item, true);
 
 const isInside = (parent: string, path: string) =>
   path !== parent && path.startsWith(parent === '/' ? '/' : `${parent}/`);
