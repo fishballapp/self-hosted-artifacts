@@ -16,12 +16,12 @@ allowBuilds:
   workerd: true
 catalog:
   "@biomejs/biome": ^2.6.9
-  "@effect/platform-node": 4.0.0
-  "@effect/vitest": 4.0.0
+  "@effect/platform-node": 4.2.1
+  "@effect/vitest": 4.2.1
   "@types/node": ^26.6.11
   "@types/yauzl": ^3.4.0
   "@types/yazl": ^3.3.1
-  effect: 4.0.0
+  effect: 4.2.1
   fflate: ^0.8.3
   miniflare: 5.20261207.1
   minimatch: ^11.0.10
