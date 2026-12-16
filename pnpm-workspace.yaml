@@ -11,7 +11,6 @@ overrides:
   "@types/node": "catalog:"
 allowBuilds:
   "@biomejs/biome": true
-  esbuild: true
   sharp: false
   workerd: true
 catalog:
